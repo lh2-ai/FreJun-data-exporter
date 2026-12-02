@@ -23,7 +23,7 @@ API responses are saved **exactly as FreJun returns them** (one JSON file per pa
 Needs Python 3.9 or newer.
 
 ```bash
-git clone https://github.com/lh2-delta/FreJun-data-exporter.git
+git clone https://github.com/lh2-ai/FreJun-data-exporter.git
 ```
 ```bash
 cd FreJun-data-exporter
@@ -51,14 +51,103 @@ Open `.env` and fill in the two values:
 
 ### 3. Give the machine S3 access
 
-The script uses the normal AWS credentials on the machine. On EC2 that's the **instance's IAM role**, so no AWS keys go into `.env`. On a laptop it's your `aws configure` profile.
+`S3_URI` only says **where** to upload. AWS also needs to know **who** is uploading, and that comes from AWS credentials on the machine, not from the URI. The script never reads AWS keys itself: boto3 picks up the machine's credentials in its [normal lookup order](https://boto3.amazonaws.com/v1/documentation/api/latest/guide/credentials.html). Nothing for AWS goes into the repo.
 
-The role or profile needs these permissions on the bucket or access point:
-- `s3:PutObject` and `s3:AbortMultipartUpload` (uploads, including recordings sent in parts)
-- `s3:ListBucket` (the final check of what's already in S3)
-- `s3:DeleteObject` (removing pages left by an unfinished earlier attempt)
+The identity that uploads needs these permissions on the bucket or access point:
 
-**If you're using an access point:** the access point policy must allow these actions too. The bucket's own policy must also delegate access to access points. The machine can be in any region: the script takes the region from the ARN.
+| Action | Why |
+|---|---|
+| `s3:PutObject` | upload files, including recordings |
+| `s3:AbortMultipartUpload` | clean up a recording upload that fails halfway (recordings go up in 8 MB parts) |
+| `s3:ListBucket` | the final `upload` step checks what is already in S3 |
+| `s3:DeleteObject` | remove pages left by an unfinished earlier attempt |
+
+If the bucket is encrypted with a KMS key (SSE-KMS), the identity also needs `kms:GenerateDataKey` on that key.
+
+#### On EC2: attach an IAM role (recommended, no access keys)
+
+1. **Create the role.** AWS console → **IAM → Roles → Create role** → trusted entity **AWS service**, use case **EC2**. Skip the managed policies and give it a name, for example `frejun-exporter`.
+2. **Give the role the S3 permissions.** Open the role → **Add permissions → Create inline policy → JSON**, and paste the policy for your `S3_URI`.
+
+   For an access point (`s3://arn:aws:s3:<region>:<account-id>:accesspoint/<name>/...`):
+
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       {
+         "Effect": "Allow",
+         "Action": "s3:ListBucket",
+         "Resource": "arn:aws:s3:<region>:<account-id>:accesspoint/<name>"
+       },
+       {
+         "Effect": "Allow",
+         "Action": ["s3:PutObject", "s3:AbortMultipartUpload", "s3:DeleteObject"],
+         "Resource": "arn:aws:s3:<region>:<account-id>:accesspoint/<name>/object/*"
+       }
+     ]
+   }
+   ```
+
+   For a plain bucket (`s3://<bucket>/...`), use `arn:aws:s3:::<bucket>` for `s3:ListBucket` and `arn:aws:s3:::<bucket>/*` for the other three.
+3. **Attach the role to the instance.** **EC2 → Instances →** select the instance **→ Actions → Security → Modify IAM role**, choose the role, **Update IAM role**. It takes effect within a minute; no restart needed.
+4. **If you use an access point, two more policies must allow it.** An access point only lets through what both its own policy and the bucket's policy allow.
+   - **Access point policy** (S3 → **Access Points** → your access point → **Permissions**): allow the role. Adding it is the safe choice; it is required when the role is in a different AWS account from the access point.
+
+     ```json
+     {
+       "Version": "2012-10-17",
+       "Statement": [{
+         "Effect": "Allow",
+         "Principal": {"AWS": "arn:aws:iam::<account-id>:role/frejun-exporter"},
+         "Action": ["s3:ListBucket", "s3:PutObject", "s3:AbortMultipartUpload", "s3:DeleteObject"],
+         "Resource": [
+           "arn:aws:s3:<region>:<account-id>:accesspoint/<name>",
+           "arn:aws:s3:<region>:<account-id>:accesspoint/<name>/object/*"
+         ]
+       }]
+     }
+     ```
+   - **Bucket policy** (S3 → the bucket behind the access point → **Permissions → Bucket policy**): delegate access to the account's access points. Many accounts already have this.
+
+     ```json
+     {
+       "Effect": "Allow",
+       "Principal": {"AWS": "*"},
+       "Action": "*",
+       "Resource": ["arn:aws:s3:::<bucket>", "arn:aws:s3:::<bucket>/*"],
+       "Condition": {"StringEquals": {"s3:DataAccessPointAccount": "<account-id>"}}
+     }
+     ```
+5. **Check it from the instance** before the real run:
+
+   ```bash
+   aws sts get-caller-identity
+   ```
+
+   The `Arn` should end in `assumed-role/frejun-exporter/i-...`. Then try a test upload to your `S3_URI` (the AWS CLI takes the same access point ARN):
+
+   ```bash
+   echo ok > /tmp/frejun-s3-test.txt && aws s3 cp /tmp/frejun-s3-test.txt "<your S3_URI>/_s3-test.txt"
+   ```
+
+   `upload: ... to s3://...` means the machine can write. `AccessDenied` means one of the policies above is missing an action. Delete the test file afterwards, or leave it: the exporter ignores it.
+
+The instance can be in any region: the script takes the region from the access point ARN. boto3 reads the role through the instance metadata service, and IMDSv2 works. Only when the script runs inside a Docker container on the instance does the metadata hop limit need to be 2 instead of 1.
+
+#### Without a role: access keys
+
+Use this only where a role isn't possible, for example on a laptop or a machine outside AWS. Create an access key for an IAM user that has the same permissions, then either:
+
+- run `aws configure` on the machine and paste the key there (stored in `~/.aws/credentials`), or
+- add it to `.env`, which git never commits:
+
+  ```bash
+  AWS_ACCESS_KEY_ID=...
+  AWS_SECRET_ACCESS_KEY=...
+  ```
+
+If the machine already has a named profile with access, put `AWS_PROFILE=<profile name>` in `.env` instead. The script loads `.env` before it connects to S3, so these are picked up. On EC2, an attached role is safer than keys: its credentials rotate on their own and there is nothing to leak.
 
 ### 4. Trial run, without uploading
 
