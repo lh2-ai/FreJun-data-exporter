@@ -1,0 +1,11 @@
+# export output, progress and logs (can contain call data)
+export-data/
+trial/
+*.log
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+# secrets
+.env

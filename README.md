@@ -1,0 +1,197 @@
+# FreJun export
+
+Exports everything from a FreJun Dialer account to S3:
+
+| Step | What | FreJun endpoint |
+|---|---|---|
+| `users` | All users, their roles, licences and assigned numbers | `GET /api/v2/integrations/users/` |
+| `numbers` | All virtual numbers | `GET /api/v2/integrations/retrieve-virtual-numbers/` |
+| `calls` | Every call log, including transcript, AI insights and `recording_url` | `GET /api/v2/integrations/calls/` |
+| `recordings` | The audio file behind every `recording_url` | the recording URL itself |
+| `analytics` | Per-user totals for each day, plus one total for the whole range | `GET /api/v2/integrations/call-analytics/` |
+| `wa_contacts` | Everyone who messaged or was messaged on WhatsApp | `GET /api/v1/whatsapp/get-whatsapp-users/` |
+| `wa_messages` | The full chat with each contact | `GET /api/v1/whatsapp/send-whatsapp-message/` |
+| `upload` | Final check that every local file is in S3 | |
+
+API responses are saved **exactly as FreJun returns them** (one JSON file per page), with no fields changed. Recordings are streamed from their URL straight into S3, in 8 MB parts, without touching the disk.
+
+## Setup on EC2
+
+The instance needs an IAM role that allows `s3:PutObject`, `s3:ListBucket` and `s3:DeleteObject` on the bucket. The script uses the instance role, so no AWS keys go into it.
+
+```bash
+sudo dnf install -y python3-pip tmux        # Amazon Linux 2023 (Ubuntu: sudo apt install -y python3-pip tmux)
+pip3 install --user -r requirements.txt
+```
+
+## Running it
+
+```bash
+export FREJUN_API_KEY='...'        # FreJun > Settings > Developer > API Key. Create it as an Owner/Admin
+export S3_BUCKET='my-bucket'
+export S3_PREFIX='frejun-export'   # optional, this is the default
+```
+
+```bash
+tmux new -s frejun
+```
+
+```bash
+python3 frejun_export.py --since 2020-01-01
+```
+
+Detach with `Ctrl+B` then `D`; reattach with `tmux attach -t frejun`. The run can take days if there are more than about 9,800 WhatsApp contacts or a lot of calls (see [How long it takes](#how-long-it-takes)), so always start it inside tmux.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--since YYYY-MM-DD` | 2020-01-01 | First day to export. Set it to when your account started. |
+| `--until YYYY-MM-DD` | today (IST) | Last day to export |
+| `--steps a,b,c` | all | Run only these steps (see the table above) |
+| `--out DIR` | `./export-data` | Local folder for raw data, progress and logs |
+| `--local-only` | off | Don't upload to S3. Use it for a trial run. |
+
+A quick trial before the real run:
+
+```bash
+python3 frejun_export.py --since 2026-11-01 --local-only --out ./trial
+```
+
+## Rate limits and parallel processing
+
+FreJun's documented limits are **200 requests per minute and 10,000 per day, per endpoint**, shared by your whole organisation. They're fixed in the code, not settings:
+
+- **Each endpoint is its own lane.** calls, analytics, WhatsApp contacts and WhatsApp messages all run at the same time, each with its own limit. Users, numbers and the WhatsApp account are one request each and run first. Recordings are downloaded from their own URLs, not through the API, so they run in a lane of their own.
+- **Requests are evenly spaced.** Each endpoint sends one request every 0.316 s (190 per minute, 5% under the limit), never in bursts. So no 60-second window can ever hold more than 190, however FreJun counts its minute.
+- **Threads per endpoint are calculated from that rate**: `ceil(190/60 × 2 s maximum response time) + 1 = 8`. Extra threads just wait for their turn, so the limit holds even if FreJun responds slowly.
+- **Daily budget:** each endpoint stops at **9,800 requests a day**, leaving 200 spare for other tools on the account. The count is kept in `state/budget.json`, so restarts on the same day know what's left. When an endpoint reaches it, only that endpoint pauses until 00:01 IST. The other endpoints keep going.
+- **If FreJun still returns 429** (for example, another tool is using the API):
+  - *per-minute*: that endpoint pauses 60 s, then runs at 80% speed for 10 minutes
+  - *per-day*: that endpoint pauses until 00:01 IST. If FreJun still refuses after midnight, it tries again every hour.
+- **Network errors and 5xx responses** retry 5 times with increasing waits. After that, the item is logged as failed and the next run retries it.
+- **Recordings:** 10 downloads in parallel. Each pauses and retries if the recording host returns 429 or 5xx.
+
+Run only **one copy at a time**. A second copy on the same folder refuses to start. Two copies on different machines would both spend the same FreJun limits.
+
+## How long it takes
+
+Requests needed, at 190 per minute and 9,800 per day for each endpoint, with all endpoints running in parallel:
+
+| Data | Requests |
+|---|---|
+| Call logs | about 1 per month in the range, plus calls ÷ 100 (or ÷ whatever page size FreJun allows) |
+| Analytics | 1 per day in the range (2020 to today is about 2,500) |
+| WhatsApp contacts | contacts ÷ page size |
+| WhatsApp messages | **at least 1 per contact**, plus 1 for each extra page of a long chat |
+
+**WhatsApp messages is the slow part.** Each contact costs at least one request, so up to about 9,800 contacts can be exported per day. 30,000 contacts take about 3–4 days, and the script pauses and resumes by itself each day.
+
+## Restarting
+
+**Re-run the same command.** It continues where it stopped, whether that was Ctrl+C, a crash, a reboot or a daily-limit pause. Progress is kept as plain files in the output folder; there's no database:
+
+| What | Counts as done when | On restart |
+|---|---|---|
+| Call pages | `raw/calls/<YYYY-MM>/page-NNNN.json` exists | only missing pages are requested |
+| A month of calls | `raw/calls/<YYYY-MM>/_DONE.json` exists | skipped |
+| Current month | never marked done | fetched fresh on every run |
+| Recordings | a line for the call in `manifests/recordings.jsonl` | skipped |
+| Analytics | `raw/analytics/daily/<date>.json` exists | skipped (today is always fetched again) |
+| WhatsApp contacts | `raw/whatsapp/<phone_number_id>/contacts/_DONE.json` exists | read from disk |
+| A contact's chat | its `messages/<contact_id>/_DONE.json` holds the same latest-message time as the contact list | skipped. A contact with newer messages is fetched again. |
+
+A chat or month that was cut off partway is fetched again from its start.
+
+**Run a single step** with `--steps`. For example, to retry only the recordings using the call pages already saved:
+
+```bash
+python3 frejun_export.py --since 2020-01-01 --steps recordings
+```
+
+**Redo a step from scratch** by deleting its folder (or marker files) under `export-data/`, then re-running. Examples:
+- `rm -r export-data/raw/whatsapp/*/contacts` to re-list contacts. Chats with no new messages are still skipped, so this is a cheap way to pick up new WhatsApp activity.
+- `rm export-data/raw/calls/2025-*/_DONE.json` to re-check 2025's calls.
+
+**Moving to a new machine:** copy the folder back down from S3 first, leaving out recordings, which only live in S3:
+
+```bash
+aws s3 sync "s3://$S3_BUCKET/$S3_PREFIX" ./export-data --exclude "recordings/*"
+```
+
+Then run the same command. The daily budget count in `state/budget.json` comes back with it.
+
+## What ends up in S3
+
+```
+s3://<bucket>/<prefix>/
+  raw/users.json
+  raw/numbers.json
+  raw/whatsapp/account.json
+  raw/calls/<YYYY-MM>/page-0001.json ...            call logs, raw
+  raw/analytics/daily/<YYYY-MM-DD>.json ...         per-user totals per day
+  raw/analytics/total_<since>_<until>.json          per-user totals for the whole range
+  raw/whatsapp/<phone_number_id>/contacts/page-0001.json ...
+  raw/whatsapp/<phone_number_id>/messages/<contact_id>/page-0001.json ...
+  recordings/<call_id>.mp3 ...
+  manifests/recordings.jsonl
+  state/    budget.json, last-run.json, failures.jsonl, _DONE markers sit next to the data
+  logs/export-<run>.log
+```
+
+### Linking a recording to its call
+
+- **File name:** each recording is saved as `recordings/<call_id>.<ext>`. The `call_id` is in every call log record. The full `recording_url` isn't used as the name, because it contains `/` and `?`, and a signed URL changes each time it's fetched.
+- **S3 metadata:** each recording keeps `call-key`, `source-url` (the recording URL without its query string) and `source-filename` (the file name from the URL).
+- **`manifests/recordings.jsonl`:** one line per call that has a recording. Look it up by `call_id` or by `recording_url`:
+
+```json
+{"call_key": "abc123", "call_id": "abc123", "id": 4512, "status": "uploaded",
+ "recording_url": "<exactly as in the call log>", "downloaded_from": "<URL actually used>",
+ "source_filename": "abc123.mp3", "key": "recordings/abc123.mp3",
+ "file": "s3://bucket/frejun-export/recordings/abc123.mp3", "bytes": 1048576,
+ "sha256": "...", "content_type": "audio/mpeg", "call_start_time": "...", "at": "..."}
+```
+
+`status` values:
+- `uploaded`: the audio is in S3.
+- `not_found`: the URL returned 404 or 410.
+- `needs_auth`: the URL returned 401 or 403, and asking FreJun for a fresh link didn't help.
+- `not_audio`: the URL returned a web page, not audio, probably a login page.
+
+Expired links are handled automatically. When a signed link returns 400, 401 or 403, the script asks FreJun for the call again by `call_id` and uses the fresh link. `downloaded_from` then differs from `recording_url`.
+
+## Logs
+
+- **Where:** each run writes `export-data/logs/export-<run>.log` (also printed to the screen and uploaded to S3 at the end).
+- **Every minute:** one status line per lane:
+
+```
+[status] wa_messages done=4210  skipped=0     failed=0    queued=812   | today 5120/9800 requests | running
+[status] calls       done=96    skipped=0     failed=0    queued=0     | today 0/9800 requests | finished
+[status] analytics   done=2501  skipped=0     failed=0    queued=0     | today 2502/9800 requests | waiting for daily reset (12-03 00:01 IST)
+```
+
+- **Failures:** each failed item is logged and also added to `state/failures.jsonl`. Re-running retries it.
+- **Exit codes:**
+  - `0`: everything exported
+  - `1`: finished, but some items failed. Re-run to retry them.
+  - `2`: fatal, such as a bad API key or no S3 access
+  - `130`: stopped by Ctrl+C or SIGTERM. Re-run to continue.
+
+Ctrl+C once stops cleanly: requests in progress finish and progress is saved. Press it twice to exit immediately.
+
+## Check these on the first real run
+
+FreJun's docs leave a few things open. Do a trial run with `--local-only`, then check:
+
+1. **Recording URLs:** open `manifests/recordings.jsonl`. If statuses are `needs_auth` or `not_audio`, the URL isn't a direct file, so ask FreJun how recordings should be downloaded.
+2. **Page size:** the log says `N calls, P page(s) of S`. If `S` is below 100, FreJun caps the page size; the script adjusts automatically.
+3. **Whether analytics `date_end` is inclusive:** add up `total_calls` across the daily files and compare with the `total_...json` file. If the daily files are all zero, FreJun treats `date_end` as exclusive. Tell me and I'll switch the requests to `day → day+1`.
+4. **WhatsApp media:** check a few message pages for how images and files appear in `message`.
+5. **Daily reset time:** the script assumes midnight IST. If the log shows "still reports the daily limit after midnight IST", it retries hourly, so nothing is lost, but it's worth knowing the real reset time.
+
+## Notes
+
+- **Timezone:** FreJun treats timestamps without a timezone as IST. Call windows and analytics days are IST dates.
+- **WhatsApp contacts** seem to be sorted by latest message, so a contact that messages during the export can move between pages and be missed. To catch them, re-run the `wa_contacts` step once the export is done (delete the `contacts` folder first). It's cheap, because chats with no new messages are skipped.
+- **Conversive:** WhatsApp chats sent through the Conversive integration are stored in Conversive, not FreJun, so they aren't in this export.
+- **API key:** the key is only ever sent to `*.frejun.com`, never to S3 or another host the recordings might be on.
