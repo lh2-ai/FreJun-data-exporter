@@ -7,8 +7,9 @@ Exports everything from a FreJun Dialer account to S3:
 | `users` | All users, their roles, licences and assigned numbers | `GET /api/v2/integrations/users/` |
 | `numbers` | All virtual numbers | `GET /api/v2/integrations/retrieve-virtual-numbers/` |
 | `calls` | Every call log, including transcript, AI insights and `recording_url` | `GET /api/v2/integrations/calls/` |
-| `recordings` | The audio file behind every `recording_url` | the recording URL itself |
-| `analytics` | Per-user totals for each day, plus one total for the whole range | `GET /api/v2/integrations/call-analytics/` |
+| `recordings` | The audio file (WAV) behind every `recording_url` | `GET /api/v1/core/call-recordings/<id>?signature=…` (the link in each call log) |
+| `analytics` | Per-user totals for each day and for each month | `GET /api/v2/integrations/call-analytics/` |
+| `wa_templates` | All WhatsApp message templates: name, status, category, language and body text with `{{1}}` placeholders | `GET /api/v1/whatsapp/templates/` |
 | `wa_contacts` | Everyone who messaged or was messaged on WhatsApp | `GET /api/v1/whatsapp/get-whatsapp-users/` |
 | `wa_messages` | The full chat with each contact | `GET /api/v1/whatsapp/send-whatsapp-message/` |
 | `upload` | Final check that every local file is in S3 | |
@@ -110,7 +111,7 @@ Three consequences:
 
 The limits are fixed in the code, not settings:
 
-- **Each endpoint is its own lane.** calls, analytics, WhatsApp contacts and WhatsApp messages all run at the same time, each with its own limit. Users, numbers and the WhatsApp account are one request each and run first. Recordings are downloaded from their own URLs, not through the API, so they run in a lane of their own.
+- **Each endpoint is its own lane.** calls, analytics, WhatsApp contacts and WhatsApp messages all run at the same time, each with its own limit. Users, numbers and the WhatsApp account are one request each and run first. Recordings are downloaded from each call's `recording_url` in a lane of their own.
 - **Requests are evenly spaced.** Each endpoint sends one request every 0.316 s (190 per minute, 5% under the limit), never in bursts. So no 60-second window can ever hold more than 190, however FreJun counts its minute.
 - **Threads per endpoint are calculated from that rate**: `ceil(190/60 × 2 s maximum response time) + 1 = 8`. Extra threads just wait for their turn, so the limit holds even if FreJun responds slowly.
 - **Daily budget:** each endpoint stops at **9,800 requests a day**, leaving 200 spare for other tools on the account. The count is kept in `state/budget.json`, so restarts on the same day know what's left. When an endpoint reaches it, only that endpoint pauses until 00:01 IST. The other endpoints keep going.
@@ -118,7 +119,7 @@ The limits are fixed in the code, not settings:
   - *per-minute*: that endpoint pauses 60 s, then runs at 80% speed for 10 minutes
   - *per-day*: that endpoint pauses until 00:01 IST. If FreJun still refuses after midnight, it tries again every hour.
 - **Network errors and 5xx responses** retry 5 times with increasing waits. After that, the item is logged as failed and the next run retries it.
-- **Recordings:** 10 downloads in parallel. Each pauses and retries if the recording host returns 429 or 5xx.
+- **Recordings are paced like an endpoint.** Real recording links point at FreJun's API host (`api.frejun.com/api/v1/core/call-recordings/…`). FreJun doesn't say whether these downloads count against its limits, so the script assumes they do: 190 per minute and 9,800 per day, with the same 429 handling. 10 downloads run in parallel so large files don't slow the pace. Links on any other host (for example S3) wouldn't be paced.
 
 Run only **one copy at a time**. A second copy on the same folder refuses to start. Two copies on different machines would both spend the same FreJun limits.
 
@@ -129,9 +130,11 @@ Requests needed, at 190 per minute and 9,800 per day for each endpoint, with all
 | Data | Requests |
 |---|---|
 | Call logs | about 1 per month in the range, plus calls ÷ 100 (or ÷ whatever page size FreJun allows) |
-| Analytics | 1 per day in the range (2020 to today is about 2,500) |
+| Analytics | 1 per day plus 1 per month in the range (2020 to today is about 2,600) |
+| WhatsApp templates | templates ÷ page size (usually 1) |
 | WhatsApp contacts | contacts ÷ page size |
 | WhatsApp messages | **at least 1 per contact**, plus 1 for each extra page of a long chat |
+| Recordings | 1 per answered call, so up to about 9,800 recordings a day |
 
 **WhatsApp messages is the slow part.** Each contact costs at least one request, so up to about 9,800 contacts can be exported per day. 30,000 contacts take about 3–4 days, and the script pauses and resumes by itself each day.
 
@@ -145,7 +148,8 @@ Requests needed, at 190 per minute and 9,800 per day for each endpoint, with all
 | A month of calls | `raw/calls/<YYYY-MM>/_DONE.json` exists | skipped |
 | Current month | never marked done | fetched fresh on every run |
 | Recordings | a line for the call in `manifests/recordings.jsonl` | skipped |
-| Analytics | `raw/analytics/daily/<date>.json` exists | skipped (today is always fetched again) |
+| Analytics | `raw/analytics/daily/<date>.json` or `monthly/<YYYY-MM>.json` exists | skipped (today and the current month are always fetched again) |
+| WhatsApp templates | never marked done | fetched fresh on every run (one or two requests) |
 | WhatsApp contacts | `raw/whatsapp/<phone_number_id>/contacts/_DONE.json` exists | read from disk |
 | A contact's chat | its `messages/<contact_id>/_DONE.json` holds the same latest-message time as the contact list | skipped. A contact with newer messages is fetched again. |
 
@@ -178,9 +182,10 @@ Everything goes under `S3_URI`:
   raw/users.json
   raw/numbers.json
   raw/whatsapp/account.json
+  raw/whatsapp/templates/page-0001.json ...          message templates, raw
   raw/calls/<YYYY-MM>/page-0001.json ...            call logs, raw
   raw/analytics/daily/<YYYY-MM-DD>.json ...         per-user totals per day
-  raw/analytics/total_<since>_<until>.json          per-user totals for the whole range
+  raw/analytics/monthly/<YYYY-MM>.json ...          per-user totals per month
   raw/whatsapp/<phone_number_id>/contacts/page-0001.json ...
   raw/whatsapp/<phone_number_id>/messages/<contact_id>/page-0001.json ...
   recordings/<call_id>.mp3 ...
@@ -235,16 +240,26 @@ Ctrl+C once stops cleanly: requests in progress finish and progress is saved. Pr
 
 FreJun's docs leave a few things open. Do a trial run with `--local-only`, then check:
 
-1. **Recording URLs:** open `manifests/recordings.jsonl`. If statuses are `needs_auth` or `not_audio`, the URL isn't a direct file, so ask FreJun how recordings should be downloaded.
+1. ~~Recording URLs~~ **Confirmed** in a real run: each link is a signed FreJun URL that returns the WAV file directly, and needs no API key. Still worth a look at `manifests/recordings.jsonl` after your first run: every line should say `uploaded`.
 2. **Page size:** the log says `N calls, P page(s) of S`. If `S` is below 100, FreJun caps the page size; the script adjusts automatically.
-3. **Whether analytics `date_end` is inclusive:** add up `total_calls` across the daily files and compare with the `total_...json` file. If the daily files are all zero, FreJun treats `date_end` as exclusive. Tell me and I'll switch the requests to `day → day+1`.
+3. ~~Whether analytics `date_end` is inclusive~~ **Confirmed inclusive** in a real run: a request with `date_start` = `date_end` = the day of a call counts that call.
 4. **WhatsApp media:** check a few message pages for how images and files appear in `message`.
 5. **Daily reset time:** the script assumes midnight IST. If the log shows "still reports the daily limit after midnight IST", it retries hourly, so nothing is lost, but it's worth knowing the real reset time.
 
 ## Notes
 
-- **Timezone:** FreJun treats timestamps without a timezone as IST. Call windows and analytics days are IST dates.
+- **Timezone.** The dates the script *sends* (call windows, analytics days) are IST, which FreJun's docs say it assumes for timestamps without a timezone. The call times FreJun *returns* are **UTC**, though, with no timezone marker: in a real run, a call made at 19:11 IST came back as `call_start_time: "2026-12-02T13:41:57"`. Add 5:30 to get IST. No call is missed because of this, since every month's window is exported.
+- **Real call-log fields differ from FreJun's docs.** A real response has `recruiter` and `recruiter_notes` (the docs say `creator` and `notes`), `call_type: "outgoing"`, `status: "not-answered"`, `call_duration` as a decimal number, and `null` for empty fields. The script saves responses unchanged, so nothing is lost, but read the real files rather than relying on the docs' field list.
+- **Only answered calls have recordings.** A call that wasn't answered comes back with `recording_url: ""`. The script skips those, so they don't appear in `manifests/recordings.jsonl`.
+- **What a real recording looks like.** `recording_url` is `https://api.frejun.com/api/v1/core/call-recordings/<recording id>?signature=<signature>`. It returns `audio/wav` (8 kHz, mono, 16-bit) with only the signature, no API key. Without the signature, FreJun returns HTTP 500. Recordings are saved as `recordings/<call_id>.wav`. The recording id in the URL is a different id from the call's `call_id`; the manifest's `source_filename` keeps it.
+- **`call_duration` is in minutes.** A 6.3-second recorded call had `call_duration: 0.1047`.
+- **How FreJun says "no data".** Found in a trial run against the real API; the script treats these as empty, not as failures:
+  - Call logs for a range with no calls: HTTP 400 `{"message":"No Calllog Found"}`. That month is marked done with 0 calls.
+  - No WhatsApp number connected: HTTP 404 `{"message":"No whatsapp number found"}`. The WhatsApp steps are skipped.
+  - Any other 400/404 whose message reads "No … found" is treated the same way.
+- **Analytics ranges are limited to one month.** FreJun rejects longer ranges with HTTP 400 `Date range should not exceed 1 month`, so totals are requested per calendar month.
 - **WhatsApp contacts** seem to be sorted by latest message, so a contact that messages during the export can move between pages and be missed. To catch them, re-run the `wa_contacts` step once the export is done (delete the `contacts` folder first). It's cheap, because chats with no new messages are skipped.
+- **WhatsApp template messages.** Sent template messages are part of each chat, saved by `wa_messages` as the text the sender stored. The messages endpoint doesn't say which template a message used or what its variable values were. The templates themselves are saved by `wa_templates`. That endpoint answers even with no WhatsApp number connected. Its `status`/`category` filters only work in list format (`['APPROVED']`); a single value returns HTTP 500. The script uses no filters.
 - **Conversive:** WhatsApp chats sent through the Conversive integration are stored in Conversive, not FreJun, so they aren't in this export.
 - **API key:** the key is only ever sent to `*.frejun.com`, never to S3 or another host the recordings might be on.
 
@@ -264,6 +279,7 @@ FreJun Dialer API docs, which this script is built from:
 | WhatsApp: account and phone numbers | https://frejun.com/docs/dialer/whatsapp/account/details/ |
 | WhatsApp: contacts | https://frejun.com/docs/dialer/whatsapp/contacts/list/ |
 | WhatsApp: messages | https://frejun.com/docs/dialer/whatsapp/messaging/get/ |
+| WhatsApp: templates | https://frejun.com/docs/dialer/whatsapp/templates/list/ |
 | Webhook events (`call.recording`, `call.summary`) | https://frejun.com/docs/dialer/webhooks/supported-events/ |
 | Full API reference | https://frejun.com/docs/dialer/api-reference/ |
 

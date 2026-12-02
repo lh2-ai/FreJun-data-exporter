@@ -57,8 +57,12 @@ SLOWDOWN_SECONDS = 600      # ... for 10 minutes
 # More threads would not go faster; the pacer is what sets the speed.
 MAX_EXPECTED_LATENCY_S = 2.0
 API_WORKERS = math.ceil(PACE_PER_MIN / 60 * MAX_EXPECTED_LATENCY_S) + 1   # = 8
-# Recording files are downloaded from their URL, not through the FreJun API,
-# and have no documented limit. 10 parallel downloads, backing off on 429/5xx.
+# Recordings are downloaded from each call's recording_url. Real FreJun links
+# point at FreJun's own API host (api.frejun.com/api/v1/core/call-recordings/
+# <id>?signature=...), so downloads from a FreJun host are paced like an API
+# endpoint (same per-minute pace and daily budget), as a precaution: FreJun
+# doesn't document whether they count. 10 parallel downloads keep the pace
+# busy even for large files; links on any other host are not paced.
 RECORDING_WORKERS = 10
 PAGE_SIZE = 100             # asked for; if FreJun caps pages lower, the script adapts
 CHUNK_SIZE = 8 * 1024 * 1024  # recordings are streamed to S3 in 8 MB parts
@@ -76,9 +80,10 @@ ENDPOINTS = {
     "wa_account": "/api/v1/whatsapp/embedded-signup/",
     "wa_contacts": "/api/v1/whatsapp/get-whatsapp-users/",
     "wa_messages": "/api/v1/whatsapp/send-whatsapp-message/",
+    "wa_templates": "/api/v1/whatsapp/templates/",
 }
 STEPS = ["users", "numbers", "calls", "recordings", "analytics",
-         "wa_contacts", "wa_messages", "upload"]
+         "wa_templates", "wa_contacts", "wa_messages", "upload"]
 
 log = logging.getLogger("frejun")
 STOP = threading.Event()
@@ -94,9 +99,18 @@ class FatalError(Exception):
 
 
 class ApiError(Exception):
-    def __init__(self, msg, status=None):
+    def __init__(self, msg, status=None, body=""):
         super().__init__(msg)
         self.status = status
+        self.body = body or ""
+
+
+def is_no_data(err):
+    """FreJun answers "nothing here" with an error instead of an empty list,
+    e.g. 400 {"message":"No Calllog Found"} for a date range without calls, or
+    404 {"message":"No whatsapp number found"} when WhatsApp isn't connected."""
+    return (isinstance(err, ApiError) and err.status in (400, 404)
+            and re.search(r"\bno\b.*\bfound\b", err.body.lower()) is not None)
 
 
 def sleep_or_stop(seconds):
@@ -380,7 +394,7 @@ def api_get(pacer, url, params=None):
             retry_wait(attempt, f"[{pacer.endpoint}] HTTP {r.status_code}")
             continue
         if r.status_code >= 400:
-            raise ApiError(f"HTTP {r.status_code}: {r.text[:500]}", r.status_code)
+            raise ApiError(f"HTTP {r.status_code}: {r.text[:500]}", r.status_code, r.text)
         try:
             return r.text, r.json()
         except ValueError:
@@ -687,7 +701,7 @@ class Exporter:
     def __init__(self, args, store, run_id):
         self.args, self.store, self.run_id = args, store, run_id
         self.book = BudgetBook(store.p("state/budget.json"))
-        self.pacers = {ep: Pacer(ep, self.book) for ep in ENDPOINTS}
+        self.pacers = {ep: Pacer(ep, self.book) for ep in [*ENDPOINTS, "recordings"]}
         self.manifest = Manifest(store)
         self.failures = Failures(store, run_id)
         self.lanes = {}
@@ -726,6 +740,10 @@ class Exporter:
         try:
             parsed = self.snapshot("wa_account", "raw/whatsapp/account")
         except ApiError as e:
+            if is_no_data(e):
+                log.info("[wa_account] no WhatsApp number is connected on this FreJun account "
+                         "(FreJun: %s). Skipping the WhatsApp steps.", e.body[:200])
+                return []
             self.failures.record("wa_account", "wa_account", e)
             log.error("[wa_account] WhatsApp account lookup failed (%s). Skipping the WhatsApp steps.", e)
             return []
@@ -771,8 +789,15 @@ class Exporter:
                 return "skipped"
             if w[2] >= now_ist().date():
                 self.store.remove_pages(d)   # current month changes, so always fetch it fresh
-            data = page_body(self.fetch_or_load("calls", f"{d}/page-0001.json", url,
-                                                self.call_params(w, 1)), "calls")
+            try:
+                data = page_body(self.fetch_or_load("calls", f"{d}/page-0001.json", url,
+                                                    self.call_params(w, 1)), "calls")
+            except ApiError as e:
+                if not is_no_data(e):
+                    raise
+                log.info("[calls] %s: no calls (FreJun: %s)", wid, e.body[:120])
+                self.window_complete(w, 0, 0, PAGE_SIZE)
+                return None
             results = data["results"]
             count = int(data.get("count") or len(results))
             per_page = PAGE_SIZE
@@ -790,9 +815,16 @@ class Exporter:
                 self.lanes["calls"].put(("page", w, n))
             return None
         n = item[2]
-        data = page_body(self.fetch_or_load("calls", f"{d}/page-{n:04d}.json", url,
-                                            self.call_params(w, n)), "calls")
-        self.queue_recordings(data["results"])
+        try:
+            results = page_body(self.fetch_or_load("calls", f"{d}/page-{n:04d}.json", url,
+                                                   self.call_params(w, n)), "calls")["results"]
+        except ApiError as e:
+            if not is_no_data(e):
+                raise
+            log.warning("[calls] %s page %d: FreJun says no calls (%s), although page 1 "
+                        "counted more; continuing", wid, n, e.body[:120])
+            results = []
+        self.queue_recordings(results)
         with self.window_lock:
             st = self.window_left[wid]
             st[0] -= 1
@@ -868,7 +900,10 @@ class Exporter:
         listed_url = listed_url or url
         attempt = 0
         while True:
-            headers = {"Authorization": f"Api-Key {API_KEY}"} if is_frejun_host(url) else {}
+            on_frejun = is_frejun_host(url)
+            headers = {"Authorization": f"Api-Key {API_KEY}"} if on_frejun else {}
+            if on_frejun:
+                self.pacers["recordings"].acquire()
             try:
                 r = file_session().get(url, headers=headers, stream=True, timeout=(10, 120))
             except requests.RequestException as e:
@@ -880,6 +915,13 @@ class Exporter:
             with r:
                 st = r.status_code
                 ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                if st == 429 and on_frejun:
+                    body = r.text[:200]
+                    if "day" in body.lower():
+                        self.pacers["recordings"].on_day_limit(body)
+                    else:
+                        self.pacers["recordings"].on_minute_limit(body)
+                    continue
                 if st == 429 or st >= 500:
                     attempt += 1
                     if attempt > MAX_RETRIES:
@@ -929,11 +971,16 @@ class Exporter:
     # ----- analytics ----------------------------------------------------------
     def do_analytics(self, item):
         url = API_BASE + ENDPOINTS["analytics"]
-        if item[0] == "total":
-            s, e = self.args.since, self.args.until
+        if item[0] == "month":
+            # FreJun rejects ranges over one month ("Date range should not exceed
+            # 1 month"), so totals are fetched per calendar month.
+            wid, s, e = item[1]
+            rel = f"raw/analytics/monthly/{wid}.json"
+            if e < now_ist().date() and self.store.exists(rel):
+                return "skipped"
             text, _ = api_get(self.pacers["analytics"], url,
                               {"date_start": f"{s:%Y-%m-%d}", "date_end": f"{e:%Y-%m-%d}"})
-            self.store.write_text(f"raw/analytics/total_{s:%Y-%m-%d}_{e:%Y-%m-%d}.json", text)
+            self.store.write_text(rel, text)
             return None
         day = item[1]
         rel = f"raw/analytics/daily/{day:%Y-%m-%d}.json"
@@ -949,7 +996,12 @@ class Exporter:
         url, n, total = API_BASE + ENDPOINTS[endpoint], 0, 0
         while url:
             n += 1
-            text, parsed = api_get(self.pacers[endpoint], url, params)
+            try:
+                text, parsed = api_get(self.pacers[endpoint], url, params)
+            except ApiError as e:
+                if n == 1 and is_no_data(e):
+                    return 0, 0      # FreJun's way of saying "empty"
+                raise
             data = page_body(parsed, endpoint)
             self.store.write_text(f"{rel_dir}/page-{n:04d}.json", text)
             on_page(data["results"])
@@ -982,6 +1034,19 @@ class Exporter:
                                                       "contacts")["results"])
             except (OSError, ValueError, ApiError):
                 continue
+
+    def export_wa_templates(self):
+        """All WhatsApp message templates (name, status, category, language,
+        components). Small and changeable, so fetched fresh on every run."""
+        d = "raw/whatsapp/templates"
+        try:
+            self.store.remove_pages(d)
+            pages, total = self.follow_pages("wa_templates", d, {}, lambda res: None)
+        except ApiError as e:
+            self.failures.record("wa_templates", "wa_templates", e)
+            log.error("[wa_templates] failed: %s", e)
+            return
+        log.info("[wa_templates] %d template(s) in %d page(s)", total, pages)
 
     def do_wa_contacts(self, pid):
         d = f"raw/whatsapp/{safe_name(pid)}/contacts"
@@ -1050,6 +1115,9 @@ class Exporter:
             self.run_snapshot("users", "users", "raw/users")
         if "numbers" in steps:
             self.run_snapshot("numbers", "numbers", "raw/numbers")
+        if "wa_templates" in steps:
+            # FreJun answers this even when no WhatsApp number is connected
+            self.export_wa_templates()
         pids = self.wa_phone_ids() if steps & {"wa_contacts", "wa_messages"} else []
 
         def lane(name, handler, workers, endpoint):
@@ -1059,7 +1127,7 @@ class Exporter:
         if "calls" in steps:
             lane("calls", self.do_calls, API_WORKERS, "calls")
         if "recordings" in steps:
-            lane("recordings", self.do_recording, RECORDING_WORKERS, None)
+            lane("recordings", self.do_recording, RECORDING_WORKERS, "recordings")
         if "analytics" in steps:
             lane("analytics", self.do_analytics, API_WORKERS, "analytics")
         if pids and "wa_contacts" in steps:
@@ -1082,7 +1150,8 @@ class Exporter:
             for w in self.month_windows():
                 self.lanes["calls"].put(("window", w))
         if "analytics" in self.lanes:
-            self.lanes["analytics"].put(("total",))
+            for w in self.month_windows():
+                self.lanes["analytics"].put(("month", w))
             d = self.args.since
             while d <= self.args.until:
                 self.lanes["analytics"].put(("day", d))
