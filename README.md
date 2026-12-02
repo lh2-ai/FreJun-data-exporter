@@ -1,4 +1,4 @@
-# FreJun export
+# FreJun data exporter
 
 Exports everything from a FreJun Dialer account to S3:
 
@@ -37,7 +37,7 @@ tmux new -s frejun
 ```
 
 ```bash
-python3 frejun_export.py --since 2020-01-01
+python3 frejun_data_exporter.py --since 2020-01-01
 ```
 
 Detach with `Ctrl+B` then `D`; reattach with `tmux attach -t frejun`. The run can take days if there are more than about 9,800 WhatsApp contacts or a lot of calls (see [How long it takes](#how-long-it-takes)), so always start it inside tmux.
@@ -53,7 +53,7 @@ Detach with `Ctrl+B` then `D`; reattach with `tmux attach -t frejun`. The run ca
 A quick trial before the real run:
 
 ```bash
-python3 frejun_export.py --since 2026-11-01 --local-only --out ./trial
+python3 frejun_data_exporter.py --since 2026-11-01 --local-only --out ./trial
 ```
 
 ## Rate limits and parallel processing
@@ -104,7 +104,7 @@ A chat or month that was cut off partway is fetched again from its start.
 **Run a single step** with `--steps`. For example, to retry only the recordings using the call pages already saved:
 
 ```bash
-python3 frejun_export.py --since 2020-01-01 --steps recordings
+python3 frejun_data_exporter.py --since 2020-01-01 --steps recordings
 ```
 
 **Redo a step from scratch** by deleting its folder (or marker files) under `export-data/`, then re-running. Examples:
