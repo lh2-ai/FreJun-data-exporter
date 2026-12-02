@@ -317,9 +317,17 @@ Expired links are handled automatically. When a signed link returns 400, 401 or 
 ```
 
 - **Failures:** each failed item is logged and also added to `state/failures.jsonl`. Re-running retries it.
+- **S3 summary:** just before the last line, the log says what this run sent to S3:
+
+```
+[s3] this run uploaded 1234 file(s), 5.6 GB, to s3://.../ (recordings: 310, 5.5 GB); 0 upload attempt(s) failed
+```
+
+  An upload that fails is logged as a WARNING and sent again by the final `upload` step. If a file still isn't in S3 at the end, the log lists it under `[s3] ... only on this machine, not in S3` and the run exits with `1`. Run `--steps upload` to send it.
+- **The log's own upload:** the log is uploaded after its last line, so it can't record that. The screen shows `log uploaded to s3://...`, or `could not upload this log to S3` with the local path (then the exit code is `1`).
 - **Exit codes:**
-  - `0`: everything exported
-  - `1`: finished, but some items failed. Re-run to retry them.
+  - `0`: everything exported and in S3
+  - `1`: finished, but some items failed or some files didn't reach S3. Re-run to retry them.
   - `2`: fatal, such as a bad API key or no S3 access
   - `130`: stopped by Ctrl+C or SIGTERM. Re-run to continue.
 

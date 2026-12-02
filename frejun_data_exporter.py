@@ -448,6 +448,12 @@ class Store:
         self.bucket = bucket
         self.prefix = (prefix or "").strip("/")
         self.s3 = None
+        # what this run sent to S3, for the summary at the end of the log
+        self.stats_lock = threading.Lock()
+        self.sent_files = self.sent_bytes = self.sent_recordings = self.recording_bytes = 0
+        self.failed_uploads = 0
+        self.unsent = set()     # files whose upload failed and has not succeeded since
+        self.final_check_ran = False
         if bucket:
             import boto3
             from boto3.s3.transfer import TransferConfig
@@ -498,13 +504,21 @@ class Store:
         if not self.s3:
             return True
         try:
+            size = self.p(rel).stat().st_size
             self.s3.upload_file(str(self.p(rel)), self.bucket, self.key(rel))
-            return True
         except Exception as e:  # noqa: BLE001
+            with self.stats_lock:
+                self.failed_uploads += 1
+                self.unsent.add(rel)
             if s3_fatal(e):
                 raise FatalError(f"S3 upload to s3://{self.bucket}/{self.key(rel)} failed: {e}")
             log.warning("S3 upload of %s failed (%s); the final upload step retries it", rel, e)
             return False
+        with self.stats_lock:
+            self.sent_files += 1
+            self.sent_bytes += size
+            self.unsent.discard(rel)
+        return True
 
     def put_stream(self, rel, fileobj, content_type, metadata):
         """Stream a download into S3 in CHUNK_SIZE parts without touching the disk.
@@ -512,6 +526,12 @@ class Store:
         if self.s3:
             self.s3.upload_fileobj(fileobj, self.bucket, self.key(rel), Config=self.transfer,
                                    ExtraArgs={"ContentType": content_type, "Metadata": metadata})
+            size = getattr(fileobj, "size", 0)
+            with self.stats_lock:
+                self.sent_files += 1
+                self.sent_bytes += size
+                self.sent_recordings += 1
+                self.recording_bytes += size
             return
         path = self.p(rel)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -528,6 +548,7 @@ class Store:
         """Upload every local file that is missing in S3 or has a different size."""
         if not self.s3:
             return 0
+        self.final_check_ran = True
         remote = {}
         pag = self.s3.get_paginator("list_objects_v2")
         for page in pag.paginate(Bucket=self.bucket, Prefix=f"{self.prefix}/" if self.prefix else ""):
@@ -541,6 +562,34 @@ class Store:
             if remote.get(self.key(rel)) != f.stat().st_size and self.upload(rel):
                 n += 1
         return n
+
+    def log_summary(self):
+        """One line on what this run sent to S3. Returns False if files are still missing there."""
+        if not self.s3:
+            return True
+        with self.stats_lock:
+            unsent = sorted(self.unsent)
+            log.info("[s3] this run uploaded %d file(s), %s, to %s (recordings: %d, %s); "
+                     "%d upload attempt(s) failed", self.sent_files, human_size(self.sent_bytes),
+                     self.where(""), self.sent_recordings, human_size(self.recording_bytes),
+                     self.failed_uploads)
+        if unsent:
+            log.warning("[s3] %d file(s) are only on this machine, not in S3: %s%s. Run again with "
+                        "--steps upload to send them.", len(unsent), ", ".join(unsent[:10]),
+                        " ..." if len(unsent) > 10 else "")
+            return False
+        if self.failed_uploads and self.final_check_ran:
+            log.info("[s3] the failed uploads were sent again by the final upload step; "
+                     "nothing is missing in S3")
+        return True
+
+
+def human_size(n):
+    for unit in ("bytes", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n} bytes" if unit == "bytes" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} TB"
 
 
 class HashingReader:
@@ -1329,6 +1378,7 @@ def main(argv=None):
         code = 2
     finally:
         exporter.book.flush()
+    s3_complete = store.log_summary()
     if code == 0 and STOP.is_set():
         log.warning("stopped before finishing. Run the same command again to continue.")
         code = 130
@@ -1336,13 +1386,24 @@ def main(argv=None):
         log.warning("finished with %d failed item(s), listed in state/failures.jsonl. "
                     "Run the same command again to retry them.", exporter.failures.count)
         code = 1
+    elif code == 0 and not s3_complete:
+        log.warning("finished, but some files did not reach S3 (listed above)")
+        code = 1
     elif code == 0:
         log.info("finished: everything exported")
     if store.s3:
+        # The log can't record its own upload, so a failure is reported on screen
+        # (and in the local copy of the log).
         try:
-            store.upload(f"logs/{log_path.name}")
-        except FatalError:
-            pass
+            sent = store.upload(f"logs/{log_path.name}")
+        except FatalError as e:
+            log.warning("%s", e)
+            sent = False
+        if sent:
+            print(f"log uploaded to {store.where(f'logs/{log_path.name}')}", file=sys.stderr)
+        else:
+            log.error("could not upload this log to S3; it is only at %s", log_path)
+            code = code or 1
     return code
 
 
