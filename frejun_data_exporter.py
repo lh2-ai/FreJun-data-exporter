@@ -747,10 +747,18 @@ class Exporter:
             self.failures.record("wa_account", "wa_account", e)
             log.error("[wa_account] WhatsApp account lookup failed (%s). Skipping the WhatsApp steps.", e)
             return []
-        data = (parsed or {}).get("data")
-        accounts = data if isinstance(data, list) else [data or {}]
-        ids = [str(n["phone_number_id"]) for a in accounts for n in (a.get("phone_numbers") or [])
-               if n.get("phone_number_id")]
+        try:
+            data = parsed.get("data")
+            accounts = data if isinstance(data, list) else [data or {}]
+            ids = [str(n["phone_number_id"]) for a in accounts for n in (a.get("phone_numbers") or [])
+                   if n.get("phone_number_id")]
+        except (AttributeError, TypeError, KeyError) as e:
+            err = ApiError(f"unexpected wa_account response ({type(e).__name__}: {e}): "
+                           f"{json.dumps(parsed)[:300]}")
+            self.failures.record("wa_account", "wa_account", err)
+            log.error("[wa_account] %s. Skipping the WhatsApp steps; the raw response is saved "
+                      "in raw/whatsapp/account.json.", err)
+            return []
         if not ids:
             log.warning("[wa_account] no WhatsApp number is connected in FreJun. Skipping the WhatsApp steps.")
         else:
@@ -1282,6 +1290,10 @@ def main(argv=None):
 
     run_id = now_ist().strftime("%Y%m%d-%H%M%S")
     log_path = setup_logging(root / "logs", run_id)
+    # a crash inside a background thread also goes to the log file, not only the terminal
+    threading.excepthook = lambda a: log.error(
+        "thread %s crashed", a.thread.name if a.thread else "?",
+        exc_info=(a.exc_type, a.exc_value, a.exc_traceback))
     store = Store(root, bucket, prefix, region)
     if env_files:
         log.info("settings read from %s", ", ".join(str(p) for p in env_files))
@@ -1309,6 +1321,11 @@ def main(argv=None):
         exporter.run(args.steps)
     except FatalError as e:
         log.error("FATAL: %s", e)
+        code = 2
+    except Exception:  # noqa: BLE001 - an unexpected bug must still reach the log file
+        STOP.set()
+        log.exception("FATAL: the export crashed unexpectedly. Progress so far is saved; "
+                      "fix the cause and run the same command again to continue.")
         code = 2
     finally:
         exporter.book.flush()
