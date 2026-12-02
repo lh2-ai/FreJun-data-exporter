@@ -6,13 +6,14 @@ Exports call logs, recordings, analytics, users, numbers, WhatsApp contacts and
 WhatsApp messages. Raw API responses are saved exactly as FreJun returns them,
 to a local folder and to S3. Recordings are streamed straight into S3.
 
-Required environment:
+Settings, read from the environment or from a .env file (in the current folder
+or next to this script; values already in the environment win):
     FREJUN_API_KEY   FreJun API key (Settings > Developer > API Key)
-    S3_BUCKET        target bucket (not needed with --local-only)
-Optional:
-    S3_PREFIX        key prefix inside the bucket (default: frejun-export)
+    S3_URI           where to upload, e.g. s3://my-bucket/frejun-export or
+                     s3://arn:aws:s3:ap-south-1:123456789012:accesspoint/my-ap/frejun-export
+                     (not needed with --local-only)
 
-See README.md for how it works, how to run it on EC2 and how to restart it.
+See README.md for setup, rate limits, and how to restart a run.
 """
 from __future__ import annotations
 
@@ -402,16 +403,41 @@ def s3_fatal(e):
         "AccessDenied", "NoSuchBucket", "InvalidAccessKeyId", "SignatureDoesNotMatch", "AllAccessDisabled")
 
 
+_ACCESS_POINT_ARN = re.compile(
+    r"^(arn:aws[a-z-]*:s3:([a-z0-9-]+):\d{12}:accesspoint[/:][A-Za-z0-9.-]+)(?:/(.*))?$")
+
+
+def parse_s3_uri(uri):
+    """S3_URI -> (bucket or access point ARN, key prefix, region or None).
+
+    Accepts  s3://bucket[/prefix]
+             s3://arn:aws:s3:<region>:<account>:accesspoint/<name>[/prefix]
+    (the s3:// is optional). boto3 takes an access point ARN wherever it takes
+    a bucket name; the client must use the access point's region."""
+    u = uri.strip()
+    if u.lower().startswith("s3://"):
+        u = u[5:]
+    m = _ACCESS_POINT_ARN.match(u)
+    if m:
+        return m.group(1), (m.group(3) or "").strip("/"), m.group(2)
+    if u.startswith("arn:"):
+        raise ValueError(f"not an S3 access point ARN: {uri}")
+    bucket, _, prefix = u.partition("/")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", bucket):
+        raise ValueError(f"not a valid bucket name: {bucket!r}")
+    return bucket, prefix.strip("/"), None
+
+
 class Store:
-    def __init__(self, root, bucket, prefix):
+    def __init__(self, root, bucket, prefix, region=None):
         self.root = Path(root).resolve()
         self.bucket = bucket
-        self.prefix = prefix.strip("/")
+        self.prefix = (prefix or "").strip("/")
         self.s3 = None
         if bucket:
             import boto3
             from boto3.s3.transfer import TransferConfig
-            self.s3 = boto3.client("s3")
+            self.s3 = boto3.client("s3", region_name=region) if region else boto3.client("s3")
             self.transfer = TransferConfig(multipart_threshold=CHUNK_SIZE,
                                            multipart_chunksize=CHUNK_SIZE, use_threads=False)
 
@@ -1131,15 +1157,50 @@ def parse_args(argv=None):
     return args
 
 
+def load_dotenv(*paths):
+    """Minimal .env reader (no extra dependency): KEY=VALUE lines, # comments,
+    optional quotes and `export`. Variables already in the environment win."""
+    loaded = []
+    for path in paths:
+        path = Path(path)
+        if not path.is_file() or path in loaded:
+            continue
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            if k.startswith("export "):
+                k = k[7:].strip()
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
+                v = v[1:-1]
+            else:
+                v = v.split(" #", 1)[0].strip()
+            if k and k not in os.environ:
+                os.environ[k] = v
+        loaded.append(path)
+    return loaded
+
+
 def main(argv=None):
     global API_KEY
     args = parse_args(argv)
+    env_files = load_dotenv(Path.cwd() / ".env", Path(__file__).resolve().parent / ".env")
     API_KEY = os.environ.get("FREJUN_API_KEY", "").strip()
     if not API_KEY:
-        sys.exit("FREJUN_API_KEY is not set")
-    bucket = None if args.local_only else os.environ.get("S3_BUCKET", "").strip()
-    if not args.local_only and not bucket:
-        sys.exit("S3_BUCKET is not set (or use --local-only for a trial run)")
+        sys.exit("FREJUN_API_KEY is not set. Add it to .env (see .env.example) or export it.")
+    bucket = prefix = region = None
+    if not args.local_only:
+        s3_uri = os.environ.get("S3_URI", "").strip()
+        if not s3_uri:
+            sys.exit("S3_URI is not set. Add it to .env (see .env.example), "
+                     "or use --local-only for a trial run.")
+        try:
+            bucket, prefix, region = parse_s3_uri(s3_uri)
+        except ValueError as e:
+            sys.exit(f"S3_URI is not valid: {e}")
 
     root = Path(args.out).resolve()
     root.mkdir(parents=True, exist_ok=True)
@@ -1152,7 +1213,9 @@ def main(argv=None):
 
     run_id = now_ist().strftime("%Y%m%d-%H%M%S")
     log_path = setup_logging(root / "logs", run_id)
-    store = Store(root, bucket, os.environ.get("S3_PREFIX", "frejun-export"))
+    store = Store(root, bucket, prefix, region)
+    if env_files:
+        log.info("settings read from %s", ", ".join(str(p) for p in env_files))
     log.info("FreJun export %s | steps: %s | %s to %s | data: %s | log: %s", run_id,
              ",".join(s for s in STEPS if s in args.steps), args.since, args.until,
              f"{store.where('')}" if store.s3 else root, log_path)

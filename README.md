@@ -15,32 +15,68 @@ Exports everything from a FreJun Dialer account to S3:
 
 API responses are saved **exactly as FreJun returns them** (one JSON file per page), with no fields changed. Recordings are streamed from their URL straight into S3, in 8 MB parts, without touching the disk.
 
-## Setup on EC2
+## Setup
 
-The instance needs an IAM role that allows `s3:PutObject`, `s3:ListBucket` and `s3:DeleteObject` on the bucket. The script uses the instance role, so no AWS keys go into it.
+### 1. Get the code and install
+
+Needs Python 3.9 or newer.
 
 ```bash
-sudo dnf install -y python3-pip tmux        # Amazon Linux 2023 (Ubuntu: sudo apt install -y python3-pip tmux)
+git clone https://github.com/lh2-delta/FreJun-data-exporter.git
+```
+```bash
+cd FreJun-data-exporter
+```
+```bash
 pip3 install --user -r requirements.txt
 ```
 
-## Running it
+On a fresh EC2 instance, install pip and tmux first: `sudo dnf install -y python3-pip tmux` on Amazon Linux 2023, or `sudo apt install -y python3-pip tmux` on Ubuntu.
+
+### 2. Fill in `.env`
 
 ```bash
-export FREJUN_API_KEY='...'        # FreJun > Settings > Developer > API Key. Create it as an Owner/Admin
-export S3_BUCKET='my-bucket'
-export S3_PREFIX='frejun-export'   # optional, this is the default
+cp .env.example .env
 ```
+
+Open `.env` and fill in the two values:
+
+| Variable | What to put | Where to get it |
+|---|---|---|
+| `FREJUN_API_KEY` | Your FreJun API key | FreJun → **Settings → Developer → API Key → Create**. Have an **Owner or Admin** create it: the key acts as the person who created it, and an admin's key should be able to see every user's calls and chats. |
+| `S3_URI` | Where to upload | A bucket, `s3://my-bucket/frejun-export`, or an access point ARN, `s3://arn:aws:s3:ap-south-1:123456789012:accesspoint/my-ap/frejun-export`. The part after the bucket or access point is an optional folder. Without it, files go to the root. |
+
+`.env` holds secrets. It is listed in `.gitignore`, so git never commits it. The script reads `.env` from the folder you run it in, or from the script's own folder. A variable that is already set in your shell overrides the value in `.env`.
+
+### 3. Give the machine S3 access
+
+The script uses the normal AWS credentials on the machine. On EC2 that's the **instance's IAM role**, so no AWS keys go into `.env`. On a laptop it's your `aws configure` profile.
+
+The role or profile needs these permissions on the bucket or access point:
+- `s3:PutObject` and `s3:AbortMultipartUpload` (uploads, including recordings sent in parts)
+- `s3:ListBucket` (the final check of what's already in S3)
+- `s3:DeleteObject` (removing pages left by an unfinished earlier attempt)
+
+**If you're using an access point:** the access point policy must allow these actions too. The bucket's own policy must also delegate access to access points. The machine can be in any region: the script takes the region from the ARN.
+
+### 4. Trial run, without uploading
+
+```bash
+python3 frejun_data_exporter.py --since 2026-11-01 --local-only --out ./trial
+```
+
+This exports one month into `./trial` and uploads nothing. Then go through [Check these on the first real run](#check-these-on-the-first-real-run).
+
+### 5. Full run
 
 ```bash
 tmux new -s frejun
 ```
-
 ```bash
 python3 frejun_data_exporter.py --since 2020-01-01
 ```
 
-Detach with `Ctrl+B` then `D`; reattach with `tmux attach -t frejun`. The run can take days if there are more than about 9,800 WhatsApp contacts or a lot of calls (see [How long it takes](#how-long-it-takes)), so always start it inside tmux.
+To leave it running, detach with `Ctrl+B` then `D`. To get back to it, run `tmux attach -t frejun`. A full run can take days with many WhatsApp contacts or calls (see [How long it takes](#how-long-it-takes)), so always start it inside tmux.
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -50,15 +86,29 @@ Detach with `Ctrl+B` then `D`; reattach with `tmux attach -t frejun`. The run ca
 | `--out DIR` | `./export-data` | Local folder for raw data, progress and logs |
 | `--local-only` | off | Don't upload to S3. Use it for a trial run. |
 
-A quick trial before the real run:
+## Rate limits
 
-```bash
-python3 frejun_data_exporter.py --since 2026-11-01 --local-only --out ./trial
-```
+### What FreJun documents
 
-## Rate limits and parallel processing
+From FreJun's [Rate Limiting](https://frejun.com/docs/dialer/getting-started/rate-limiting/) page:
 
-FreJun's documented limits are **200 requests per minute and 10,000 per day, per endpoint**, shared by your whole organisation. They're fixed in the code, not settings:
+| Limit | Value | Scope |
+|---|---|---|
+| Per minute | **200 requests** | per organisation, applied **per endpoint** |
+| Per day | **10,000 requests** | per organisation, applied **per endpoint** |
+
+- **Going over:** FreJun returns HTTP `429` with the message `Too many requests (org per minute limit reached)` or `Too many requests (org per day limit reached)`.
+- **Not documented:** a `Retry-After` header, and what time the daily count resets.
+- **WhatsApp:** the WhatsApp API (`/api/v1/whatsapp/...`) "uses the same setup and authorization flow as the core APIs" ([WhatsApp authorization](https://frejun.com/docs/dialer/whatsapp/authorization/)). The rate-limit page doesn't say whether the limits also apply to it, so the script assumes they do.
+
+Three consequences:
+- **Endpoints don't share a limit.** Call logs, analytics, WhatsApp contacts and WhatsApp messages each have their own 200/min and 10,000/day, so they can safely run at the same time.
+- **The whole organisation shares each limit.** Any other tool on your FreJun account calling the same endpoint (a CRM sync, a webhook handler) uses up the same allowance.
+- **WhatsApp messages is the bottleneck.** FreJun has no "all messages" endpoint, so it's at least one request per contact: about 9,800 contacts a day at most.
+
+### How the script stays under them
+
+The limits are fixed in the code, not settings:
 
 - **Each endpoint is its own lane.** calls, analytics, WhatsApp contacts and WhatsApp messages all run at the same time, each with its own limit. Users, numbers and the WhatsApp account are one request each and run first. Recordings are downloaded from their own URLs, not through the API, so they run in a lane of their own.
 - **Requests are evenly spaced.** Each endpoint sends one request every 0.316 s (190 per minute, 5% under the limit), never in bursts. So no 60-second window can ever hold more than 190, however FreJun counts its minute.
@@ -114,15 +164,17 @@ python3 frejun_data_exporter.py --since 2020-01-01 --steps recordings
 **Moving to a new machine:** copy the folder back down from S3 first, leaving out recordings, which only live in S3:
 
 ```bash
-aws s3 sync "s3://$S3_BUCKET/$S3_PREFIX" ./export-data --exclude "recordings/*"
+aws s3 sync "<your S3_URI>" ./export-data --exclude "recordings/*"
 ```
 
-Then run the same command. The daily budget count in `state/budget.json` comes back with it.
+The AWS CLI accepts the same `s3://...` value as `S3_URI`, including an access point ARN. Then copy `.env` across and run the same command. The daily budget count in `state/budget.json` comes back with it.
 
 ## What ends up in S3
 
+Everything goes under `S3_URI`:
+
 ```
-s3://<bucket>/<prefix>/
+<S3_URI>/
   raw/users.json
   raw/numbers.json
   raw/whatsapp/account.json
@@ -195,3 +247,30 @@ FreJun's docs leave a few things open. Do a trial run with `--local-only`, then 
 - **WhatsApp contacts** seem to be sorted by latest message, so a contact that messages during the export can move between pages and be missed. To catch them, re-run the `wa_contacts` step once the export is done (delete the `contacts` folder first). It's cheap, because chats with no new messages are skipped.
 - **Conversive:** WhatsApp chats sent through the Conversive integration are stored in Conversive, not FreJun, so they aren't in this export.
 - **API key:** the key is only ever sent to `*.frejun.com`, never to S3 or another host the recordings might be on.
+
+## References
+
+FreJun Dialer API docs, which this script is built from:
+
+| Topic | Link |
+|---|---|
+| Rate limits (200/min, 10,000/day, per endpoint) | https://frejun.com/docs/dialer/getting-started/rate-limiting/ |
+| API key and OAuth | https://frejun.com/docs/dialer/getting-started/authorization/ |
+| Base URL, `email` parameter, IST timestamps | https://frejun.com/docs/dialer/getting-started/using-api/ |
+| Call logs and call analytics | https://frejun.com/docs/dialer/calling/logs-analytics/ |
+| Users | https://frejun.com/docs/dialer/users/list/ |
+| Virtual numbers | https://frejun.com/docs/dialer/numbers/retrieve/ |
+| WhatsApp: base URL and authorization | https://frejun.com/docs/dialer/whatsapp/authorization/ |
+| WhatsApp: account and phone numbers | https://frejun.com/docs/dialer/whatsapp/account/details/ |
+| WhatsApp: contacts | https://frejun.com/docs/dialer/whatsapp/contacts/list/ |
+| WhatsApp: messages | https://frejun.com/docs/dialer/whatsapp/messaging/get/ |
+| Webhook events (`call.recording`, `call.summary`) | https://frejun.com/docs/dialer/webhooks/supported-events/ |
+| Full API reference | https://frejun.com/docs/dialer/api-reference/ |
+
+AWS:
+
+| Topic | Link |
+|---|---|
+| S3 access points | https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-points.html |
+| IAM roles for EC2 (credentials without keys) | https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/iam-roles-for-amazon-ec2.html |
+| boto3 credential lookup order | https://boto3.amazonaws.com/v1/documentation/api/latest/guide/credentials.html |
