@@ -9,8 +9,9 @@ to a local folder and to S3. Recordings are streamed straight into S3.
 Settings, read from the environment or from a .env file (in the current folder
 or next to this script; values already in the environment win):
     FREJUN_API_KEY   FreJun API key (Settings > Developer > API Key)
-    S3_URI           where to upload, e.g. s3://my-bucket/frejun-export or
-                     s3://arn:aws:s3:ap-south-1:123456789012:accesspoint/my-ap/frejun-export
+    S3_URI           where to upload, e.g. s3://my-bucket, s3://my-bucket/exports or
+                     s3://arn:aws:s3:ap-south-1:123456789012:accesspoint/my-ap
+                     Everything goes into a frejun/ folder created inside it.
                      (not needed with --local-only)
 
 See README.md for setup, rate limits, and how to restart a run.
@@ -65,6 +66,7 @@ API_WORKERS = math.ceil(PACE_PER_MIN / 60 * MAX_EXPECTED_LATENCY_S) + 1   # = 8
 # busy even for large files; links on any other host are not paced.
 RECORDING_WORKERS = 10
 PAGE_SIZE = 100             # asked for; if FreJun caps pages lower, the script adapts
+EXPORT_FOLDER = "frejun"    # created inside S3_URI; every uploaded file goes under it
 CHUNK_SIZE = 8 * 1024 * 1024  # recordings are streamed to S3 in 8 MB parts
 MAX_RETRIES = 5
 HTTP_TIMEOUT = (10, 60)     # seconds: connect, read
@@ -1327,6 +1329,9 @@ def main(argv=None):
             bucket, prefix, region = parse_s3_uri(s3_uri)
         except ValueError as e:
             sys.exit(f"S3_URI is not valid: {e}")
+        # everything goes into one folder inside S3_URI, so the export never
+        # mixes with whatever else is already in the bucket or folder
+        prefix = f"{prefix}/{EXPORT_FOLDER}" if prefix else EXPORT_FOLDER
 
     root = Path(args.out).resolve()
     root.mkdir(parents=True, exist_ok=True)

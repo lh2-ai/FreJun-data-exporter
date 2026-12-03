@@ -45,7 +45,7 @@ Open `.env` and fill in the two values:
 | Variable | What to put | Where to get it |
 |---|---|---|
 | `FREJUN_API_KEY` | Your FreJun API key | FreJun → **Settings → Developer → API Key → Create**. Have an **Owner or Admin** create it: the key acts as the person who created it, and an admin's key should be able to see every user's calls and chats. |
-| `S3_URI` | Where to upload | A bucket, `s3://my-bucket/frejun-export`, or an access point ARN, `s3://arn:aws:s3:ap-south-1:123456789012:accesspoint/my-ap/frejun-export`. The part after the bucket or access point is an optional folder. Without it, files go to the root. |
+| `S3_URI` | Where to upload | A bucket (`s3://my-bucket`), a folder in a bucket (`s3://my-bucket/exports`), or an access point ARN with an optional folder (`s3://arn:aws:s3:ap-south-1:123456789012:accesspoint/my-ap`). The script always creates a **`frejun/`** folder inside it and puts everything there, e.g. `s3://my-bucket/exports/frejun/...`. |
 
 `.env` holds secrets. It is listed in `.gitignore`, so git never commits it. The script reads `.env` from the folder you run it in, or from the script's own folder. A variable that is already set in your shell overrides the value in `.env`.
 
@@ -257,17 +257,17 @@ python3 frejun_data_exporter.py --since 2020-01-01 --steps recordings
 **Moving to a new machine:** copy the folder back down from S3 first, leaving out recordings, which only live in S3:
 
 ```bash
-aws s3 sync "<your S3_URI>" ./export-data --exclude "recordings/*"
+aws s3 sync "<your S3_URI>/frejun" ./export-data --exclude "recordings/*"
 ```
 
 The AWS CLI accepts the same `s3://...` value as `S3_URI`, including an access point ARN. Then copy `.env` across and run the same command. The daily budget count in `state/budget.json` comes back with it.
 
 ## What ends up in S3
 
-Everything goes under `S3_URI`:
+Everything goes into a `frejun/` folder inside `S3_URI`. The script creates the folder; nothing outside it is touched:
 
 ```
-<S3_URI>/
+<S3_URI>/frejun/
   raw/users.json
   raw/numbers.json
   raw/whatsapp/account.json
@@ -293,7 +293,7 @@ Everything goes under `S3_URI`:
 {"call_key": "abc123", "call_id": "abc123", "id": 4512, "status": "uploaded",
  "recording_url": "<exactly as in the call log>", "downloaded_from": "<URL actually used>",
  "source_filename": "abc123.mp3", "key": "recordings/abc123.mp3",
- "file": "s3://bucket/frejun-export/recordings/abc123.mp3", "bytes": 1048576,
+ "file": "s3://bucket/frejun/recordings/abc123.mp3", "bytes": 1048576,
  "sha256": "...", "content_type": "audio/mpeg", "call_start_time": "...", "at": "..."}
 ```
 
